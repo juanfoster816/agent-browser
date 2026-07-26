@@ -17,6 +17,18 @@ use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
 
 use super::cdp::client::CdpClient;
 
+/// Frame ids are process-wide, not per stream server.
+///
+/// A client in ack pacing tracks the newest id it has acknowledged. If ids
+/// restarted whenever the CDP event loop did (a browser relaunch, a stream
+/// disable and enable), every id after the restart would look older than what
+/// that client already acknowledged, and its frames would stop for good.
+static FRAME_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn next_frame_seq() -> u64 {
+    FRAME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 /// Shared activity clock for daemon commands and dashboard input.
 ///
 /// The timestamp lets the idle-shutdown path re-check activity after waiting
@@ -82,6 +94,9 @@ pub struct StreamServer {
     port: u16,
     session_name: String,
     frame_tx: broadcast::Sender<String>,
+    /// Latest-value channel for screencast frames. Slow clients skip straight
+    /// to the newest frame instead of draining a stale ordered backlog.
+    frame_watch: watch::Sender<Option<Arc<String>>>,
     client_count: Arc<Mutex<usize>>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
     /// The active CDP page session ID (from Target.attachToTarget).
@@ -94,7 +109,6 @@ pub struct StreamServer {
     viewport_height: Arc<Mutex<u32>>,
     last_tabs: Arc<RwLock<Vec<Value>>>,
     last_engine: Arc<RwLock<String>>,
-    last_frame: Arc<RwLock<Option<String>>>,
     recording: Arc<Mutex<bool>>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -227,6 +241,7 @@ impl StreamServer {
         let port = actual_addr.port();
 
         let (frame_tx, _) = broadcast::channel::<String>(64);
+        let (frame_watch_tx, frame_watch_rx) = watch::channel::<Option<Arc<String>>>(None);
         let client_count = Arc::new(Mutex::new(0usize));
         let client_notify = Arc::new(Notify::new());
         let screencasting = Arc::new(Mutex::new(false));
@@ -235,7 +250,6 @@ impl StreamServer {
         let viewport_height = Arc::new(Mutex::new(720u32));
         let last_tabs = Arc::new(RwLock::new(Vec::<Value>::new()));
         let last_engine = Arc::new(RwLock::new("chrome".to_string()));
-        let last_frame = Arc::new(RwLock::new(None::<String>));
         let recording = Arc::new(Mutex::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -251,14 +265,15 @@ impl StreamServer {
         let vh_clone = viewport_height.clone();
         let last_tabs_clone = last_tabs.clone();
         let last_engine_clone = last_engine.clone();
-        let last_frame_clone = last_frame.clone();
         let recording_clone = recording.clone();
         let accept_shutdown_rx = shutdown_rx.clone();
         let session_name_clone = session_id.clone();
+        let frame_watch_accept = frame_watch_rx.clone();
         let accept_task = tokio::spawn(async move {
             websocket::accept_loop(
                 listener,
                 frame_tx_clone,
+                frame_watch_accept,
                 client_count_clone,
                 client_slot_clone,
                 notify_clone,
@@ -269,7 +284,6 @@ impl StreamServer {
                 vh_clone,
                 last_tabs_clone,
                 last_engine_clone,
-                last_frame_clone,
                 recording_clone,
                 accept_shutdown_rx,
                 session_name_clone,
@@ -285,13 +299,14 @@ impl StreamServer {
         let cdp_session_bg = cdp_session_id.clone();
         let vw_bg = viewport_width.clone();
         let vh_bg = viewport_height.clone();
-        let last_frame_bg = last_frame.clone();
         let last_tabs_bg = last_tabs.clone();
         let last_engine_bg = last_engine.clone();
         let recording_bg = recording.clone();
+        let frame_watch_bg = frame_watch_tx.clone();
         let cdp_task = tokio::spawn(async move {
             cdp_loop::cdp_event_loop(
                 frame_tx_bg,
+                frame_watch_bg,
                 client_slot_bg,
                 client_notify_bg,
                 screencasting_bg,
@@ -299,7 +314,6 @@ impl StreamServer {
                 cdp_session_bg,
                 vw_bg,
                 vh_bg,
-                last_frame_bg,
                 last_tabs_bg,
                 last_engine_bg,
                 recording_bg,
@@ -313,6 +327,7 @@ impl StreamServer {
                 port,
                 session_name: session_id,
                 frame_tx,
+                frame_watch: frame_watch_tx,
                 client_count,
                 client_slot: client_slot.clone(),
                 cdp_session_id,
@@ -323,7 +338,6 @@ impl StreamServer {
                 viewport_height,
                 last_tabs,
                 last_engine,
-                last_frame,
                 recording,
                 shutdown_tx,
                 accept_task: Mutex::new(Some(accept_task)),
@@ -339,17 +353,15 @@ impl StreamServer {
 
     /// Broadcast a raw frame string (legacy).
     pub fn broadcast_frame(&self, frame_json: &str) {
-        let s = frame_json.to_string();
-        if let Ok(mut lf) = self.last_frame.try_write() {
-            *lf = Some(s.clone());
-        }
-        let _ = self.frame_tx.send(s);
+        self.frame_watch
+            .send_replace(Some(Arc::new(frame_json.to_string())));
     }
 
     /// Broadcast a screencast frame with structured metadata.
     pub fn broadcast_screencast_frame(&self, base64_data: &str, metadata: &FrameMetadata) {
         let msg = json!({
             "type": "frame",
+            "seq": next_frame_seq(),
             "data": base64_data,
             "metadata": {
                 "offsetTop": metadata.offset_top,
@@ -361,11 +373,8 @@ impl StreamServer {
                 "timestamp": metadata.timestamp,
             }
         });
-        let s = msg.to_string();
-        if let Ok(mut lf) = self.last_frame.try_write() {
-            *lf = Some(s.clone());
-        }
-        let _ = self.frame_tx.send(s);
+        self.frame_watch
+            .send_replace(Some(Arc::new(msg.to_string())));
     }
 
     /// Broadcast a status message to all connected clients.
@@ -535,5 +544,456 @@ mod tests {
         assert_eq!(meta.device_width, 1280);
         assert_eq!(meta.device_height, 720);
         assert_eq!(meta.page_scale_factor, 1.0);
+    }
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    type WsClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn connect_client(port: u16) -> WsClient {
+        connect_client_to(port, "/").await
+    }
+
+    async fn connect_client_to(port: u16, target: &str) -> WsClient {
+        let (ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}{}", port, target))
+                .await
+                .expect("client connect");
+        ws
+    }
+
+    /// Read messages until one of type "frame" arrives (skipping status/tabs),
+    /// with a timeout so a broken server fails the test instead of hanging.
+    async fn next_frame(ws: &mut WsClient) -> Value {
+        loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+                .await
+                .expect("timed out waiting for frame")
+                .expect("stream ended")
+                .expect("ws error");
+            if let Message::Text(text) = msg {
+                let parsed: Value = serde_json::from_str(&text).expect("valid json");
+                if parsed.get("type").and_then(|v| v.as_str()) == Some("frame") {
+                    return parsed;
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_new_client_receives_latest_frame_only() {
+        let (server, _slot) = StreamServer::start_without_client(
+            0,
+            "t1".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server start");
+
+        // Frames sent before any client connects: only the newest survives.
+        server.broadcast_frame(r#"{"type":"frame","data":"stale"}"#);
+        server.broadcast_frame(r#"{"type":"frame","data":"fresh"}"#);
+
+        let mut ws = connect_client(server.port()).await;
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("data").and_then(|v| v.as_str()), Some("fresh"));
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_max_fps_cap_skips_stale_frames() {
+        let (server, _slot) = StreamServer::start_without_client(
+            0,
+            "t2".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server start");
+
+        let mut ws = connect_client(server.port()).await;
+        ws.send(Message::Text(r#"{"type":"config","maxFps":1}"#.to_string()))
+            .await
+            .expect("send config");
+        // Let the reader task apply the config before frames start flowing.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // First frame after the cap is immediate.
+        server.broadcast_frame(r#"{"type":"frame","data":"first"}"#);
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("data").and_then(|v| v.as_str()), Some("first"));
+
+        // Two frames inside one throttle window: the older one is skipped.
+        server.broadcast_frame(r#"{"type":"frame","data":"skipped"}"#);
+        server.broadcast_frame(r#"{"type":"frame","data":"latest"}"#);
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("data").and_then(|v| v.as_str()), Some("latest"));
+
+        server.shutdown().await;
+    }
+
+    /// Assert no frame arrives within `ms`. Used to prove the writer is
+    /// holding rather than streaming; a plain `next_frame` would pass on the
+    /// very behavior these tests exist to forbid.
+    async fn expect_no_frame(ws: &mut WsClient, ms: u64) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            match tokio::time::timeout(remaining, ws.next()).await {
+                Err(_) => return,
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    let parsed: Value = serde_json::from_str(&text).expect("valid json");
+                    assert_ne!(
+                        parsed.get("type").and_then(|v| v.as_str()),
+                        Some("frame"),
+                        "frame delivered while the client owed an acknowledgement"
+                    );
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+
+    /// Ack pacing keeps one frame in flight, and the frames produced while the
+    /// client owes an acknowledgement collapse to the newest one. Without this,
+    /// latest-frame-wins stops at the socket: everything already written is
+    /// delivered in order, so a client that stalls drains a stale backlog.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ack_pacing_holds_one_frame_and_skips_to_newest() {
+        let (server, _slot) = StreamServer::start_without_client(
+            0,
+            "t5".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server start");
+
+        let mut ws = connect_client(server.port()).await;
+        ws.send(Message::Text(
+            r#"{"type":"config","pacing":"ack"}"#.to_string(),
+        ))
+        .await
+        .expect("send config");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        server.broadcast_frame(r#"{"type":"frame","seq":1,"data":"one"}"#);
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("seq").and_then(|v| v.as_u64()), Some(1));
+
+        // Two more frames while frame 1 is unacknowledged: neither may be sent.
+        server.broadcast_frame(r#"{"type":"frame","seq":2,"data":"two"}"#);
+        server.broadcast_frame(r#"{"type":"frame","seq":3,"data":"three"}"#);
+        expect_no_frame(&mut ws, 300).await;
+
+        // Acknowledging releases exactly one frame, and it is the newest, not
+        // the next in order.
+        ws.send(Message::Text(r#"{"type":"ack","seq":1}"#.to_string()))
+            .await
+            .expect("send ack");
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("seq").and_then(|v| v.as_u64()), Some(3));
+
+        server.shutdown().await;
+    }
+
+    /// Ack pacing declared on the URL covers the connection's opening frame. A
+    /// `config` message cannot: by the time it arrives the cached frame has
+    /// already been written, so a client that opted in immediately still got two
+    /// frames without acknowledging either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_url_ack_pacing_covers_the_opening_frame() {
+        let (server, _slot) = StreamServer::start_without_client(
+            0,
+            "t10".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server start");
+
+        // A frame exists before the client connects, so it will be seeded.
+        server.broadcast_frame(r#"{"type":"frame","seq":1,"data":"seed"}"#);
+        let mut ws = connect_client_to(server.port(), "/?pacing=ack").await;
+
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("seq").and_then(|v| v.as_u64()), Some(1));
+
+        // Nothing else may follow while the seed is unacknowledged.
+        server.broadcast_frame(r#"{"type":"frame","seq":2,"data":"two"}"#);
+        server.broadcast_frame(r#"{"type":"frame","seq":3,"data":"three"}"#);
+        expect_no_frame(&mut ws, 300).await;
+
+        ws.send(Message::Text(r#"{"type":"ack","seq":1}"#.to_string()))
+            .await
+            .expect("send ack");
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("seq").and_then(|v| v.as_u64()), Some(3));
+
+        server.shutdown().await;
+    }
+
+    /// A client that acknowledges an id ahead of anything it was sent must not
+    /// wedge its own stream. The acknowledged watermark only moves forward, so
+    /// a premature high ack would otherwise swallow every later acknowledgement
+    /// and the writer would wait on a notification that never comes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ack_ahead_of_the_stream_does_not_wedge_the_writer() {
+        let (server, _slot) = StreamServer::start_without_client(
+            0,
+            "t9".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server start");
+
+        let mut ws = connect_client(server.port()).await;
+        ws.send(Message::Text(
+            r#"{"type":"config","pacing":"ack"}"#.to_string(),
+        ))
+        .await
+        .expect("send config");
+        ws.send(Message::Text(r#"{"type":"ack","seq":9999999}"#.to_string()))
+            .await
+            .expect("send premature ack");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // Delivery continues: each frame is covered by the watermark already
+        // banked, so the writer never blocks on it.
+        for (seq, data) in [(1, "one"), (2, "two"), (3, "three")] {
+            server.broadcast_frame(&format!(
+                r#"{{"type":"frame","seq":{},"data":"{}"}}"#,
+                seq, data
+            ));
+            let frame = next_frame(&mut ws).await;
+            assert_eq!(frame.get("seq").and_then(|v| v.as_u64()), Some(seq));
+        }
+
+        server.shutdown().await;
+    }
+
+    /// Returning to push pacing must release a frame that is still waiting on
+    /// an acknowledgement the client will now never send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_leaving_ack_pacing_releases_the_held_frame() {
+        let (server, _slot) = StreamServer::start_without_client(
+            0,
+            "t6".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server start");
+
+        let mut ws = connect_client(server.port()).await;
+        ws.send(Message::Text(
+            r#"{"type":"config","pacing":"ack"}"#.to_string(),
+        ))
+        .await
+        .expect("send config");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        server.broadcast_frame(r#"{"type":"frame","seq":1,"data":"one"}"#);
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("seq").and_then(|v| v.as_u64()), Some(1));
+
+        server.broadcast_frame(r#"{"type":"frame","seq":2,"data":"two"}"#);
+        expect_no_frame(&mut ws, 200).await;
+
+        ws.send(Message::Text(
+            r#"{"type":"config","pacing":"push"}"#.to_string(),
+        ))
+        .await
+        .expect("send config");
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("seq").and_then(|v| v.as_u64()), Some(2));
+
+        server.shutdown().await;
+    }
+
+    /// Frame ids must keep climbing across stream server restarts. Regression
+    /// guard: a per-server counter restarted at 1 on every browser relaunch,
+    /// and a client in ack pacing that had already acknowledged a higher id
+    /// would treat every later frame as older than its watermark, so its
+    /// stream stopped permanently.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_frame_ids_survive_a_stream_server_restart() {
+        let meta = FrameMetadata::default();
+
+        let (first, _slot) = StreamServer::start_without_client(
+            0,
+            "t8".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server start");
+        let mut ws = connect_client(first.port()).await;
+        first.broadcast_screencast_frame("aaa", &meta);
+        let before = next_frame(&mut ws)
+            .await
+            .get("seq")
+            .and_then(|v| v.as_u64())
+            .expect("frame carries an id");
+        first.shutdown().await;
+
+        let (second, _slot2) = StreamServer::start_without_client(
+            0,
+            "t8b".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server restart");
+        let mut ws2 = connect_client(second.port()).await;
+        second.broadcast_screencast_frame("bbb", &meta);
+        let after = next_frame(&mut ws2)
+            .await
+            .get("seq")
+            .and_then(|v| v.as_u64())
+            .expect("frame carries an id");
+
+        assert!(
+            after > before,
+            "frame id went backwards across a restart: {} then {}",
+            before,
+            after
+        );
+
+        second.shutdown().await;
+    }
+
+    /// A config message must not deadlock the reader against its own watch
+    /// channel. Regression guard: reading the current settings directly in the
+    /// `if let` scrutinee kept the read guard alive across `send_replace`, and
+    /// the connection went silent from the first config message onward.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_repeated_config_messages_keep_the_connection_live() {
+        let (server, _slot) = StreamServer::start_without_client(
+            0,
+            "t7".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server start");
+
+        let mut ws = connect_client(server.port()).await;
+        for msg in [
+            r#"{"type":"config","maxFps":30}"#,
+            r#"{"type":"config","pacing":"ack"}"#,
+            r#"{"type":"config","pacing":"push"}"#,
+            r#"{"type":"config","maxFps":0}"#,
+        ] {
+            ws.send(Message::Text(msg.to_string()))
+                .await
+                .expect("send config");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        server.broadcast_frame(r#"{"type":"frame","seq":9,"data":"live"}"#);
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("seq").and_then(|v| v.as_u64()), Some(9));
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_uncapped_client_receives_consecutive_frames() {
+        let (server, _slot) = StreamServer::start_without_client(
+            0,
+            "t3".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server start");
+
+        let mut ws = connect_client(server.port()).await;
+        // No config message: delivery is uncapped by default. Timed, because
+        // asserting only that both frames arrive passes at any rate: a default
+        // of 1 fps still delivers two frames, just a second apart.
+        let started = tokio::time::Instant::now();
+        server.broadcast_frame(r#"{"type":"frame","data":"one"}"#);
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("data").and_then(|v| v.as_str()), Some("one"));
+
+        server.broadcast_frame(r#"{"type":"frame","data":"two"}"#);
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.get("data").and_then(|v| v.as_str()), Some("two"));
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "two frames took {:?}: delivery is being throttled, so the default is not uncapped",
+            elapsed
+        );
+
+        server.shutdown().await;
+    }
+
+    /// Loosening a client's own cap mid-stream must take effect immediately.
+    /// Regression guard: previously the writer stayed asleep on the deadline
+    /// computed from the old (slower) rate, so the first frame after switching
+    /// from 1 fps to uncapped was delayed by nearly the old interval (~1s).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_loosening_cap_midstream_takes_effect_immediately() {
+        let (server, _slot) = StreamServer::start_without_client(
+            0,
+            "t4".to_string(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .expect("server start");
+
+        let mut ws = connect_client(server.port()).await;
+        ws.send(Message::Text(r#"{"type":"config","maxFps":1}"#.to_string()))
+            .await
+            .expect("send config");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // First frame is immediate and arms next_allowed = now + 1s (1 fps).
+        server.broadcast_frame(r#"{"type":"frame","data":"a"}"#);
+        assert_eq!(
+            next_frame(&mut ws)
+                .await
+                .get("data")
+                .and_then(|v| v.as_str()),
+            Some("a")
+        );
+
+        // Loosen to uncapped, then send a frame. It must not wait out the
+        // stale 1 fps deadline.
+        ws.send(Message::Text(r#"{"type":"config","maxFps":0}"#.to_string()))
+            .await
+            .expect("send config uncapped");
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let t0 = std::time::Instant::now();
+        server.broadcast_frame(r#"{"type":"frame","data":"b"}"#);
+        assert_eq!(
+            next_frame(&mut ws)
+                .await
+                .get("data")
+                .and_then(|v| v.as_str()),
+            Some("b")
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "uncapped frame after loosening the cap stalled for {elapsed:?}"
+        );
+
+        server.shutdown().await;
     }
 }
